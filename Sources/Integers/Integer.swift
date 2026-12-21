@@ -100,13 +100,17 @@ public struct Integer : Codable, Sendable {
     private func isEqual (_ n: Self) -> Bool { digit == n.digit && negative == n.negative }
     
     static private func normalize(_ a: inout Self) {
-        let size = a.digit.count
-        var i = size
-        while i != 0 && a.digit[i-1] == 0 { i -= 1 }
-        
-        // remove leading zeros
-		if i != size { a.digit.removeSubrange(i...) }
+		normalize(&a.digit)
     }
+	
+	static private func normalize(_ a: inout Digits) {
+		let size = a.count
+		var i = size
+		while i != 0 && a[i-1] == 0 { i -= 1 }
+		
+		// remove leading zeros
+		if i != size { a.removeSubrange(i...) }
+	}
     
     /// Adds the absolute values of two integers.
     static private func addAbs (_ a: Self, b: Self) -> Self {
@@ -160,8 +164,8 @@ public struct Integer : Codable, Sendable {
     /// infinity is returned.
     public var double : Double {
         let (x, e) = scaledDouble()
-        if e > Int(Int32.max / Self.shift) { return Double.infinity }
-        return ldexp(x, Int32(e) * Self.shift)
+        if e > Int(Int32.max / Int32(Self.shift)) { return Double.infinity }
+        return ldexp(x, Int32(e) * Int32(Self.shift))
     }
     
     /// Returns a mantissa *x* and exponent *e* approximation of *self*,
@@ -233,16 +237,16 @@ public struct Integer : Codable, Sendable {
         let sizeA = x.digit.count
         let sizeB = y.digit.count
         var z = Self(size: sizeA, negative: sign)
-        var borrow: Digit = 0
+        var borrow: TwoDigits = 0
         for i in 0..<sizeB {
-            borrow = x.digit[i]-y.digit[i]-borrow
-            z.digit[i] = borrow & mask
+            borrow = TwoDigits(x.digit[i])-TwoDigits(y.digit[i])-TwoDigits(borrow)
+            z.digit[i] = Digit(borrow & TwoDigits(mask))
             borrow >>= shift
             borrow &= 1 /* keep only 1 sign bit */
         }
         for i in sizeB..<sizeA {
-            borrow = x.digit[i]-borrow
-            z.digit[i] = borrow & mask
+			borrow = TwoDigits(x.digit[i])-borrow
+            z.digit[i] = Digit(borrow) & mask
             borrow >>= shift
             borrow &= 1
         }
@@ -314,26 +318,27 @@ public struct Integer : Codable, Sendable {
     /// *pin=pout* on entry, which saves oodles of mallocs/frees in
     /// Integer format, but that should be done with great care since Integers are
     /// immutable.
-	static private func inplaceDivRem1 (_ pout: inout [Digit], pin: [Digit], psize: Int, n: Digit) -> Digit {
-        assert(n > 0 && n < base, "\(#function): assertion failed")
+	static private func divRem (_ pout: inout [Digit], pin: [Digit], psize: Int, n: Digit) -> Digit {
+		precondition(n > 0 && n < base, "\(#function): assertion failed")
         var rem: TwoDigits = 0
+		var hi: TwoDigits = 0
+		let n = TwoDigits(n)
         for size in (0..<psize).reversed() {
             rem = (rem << TwoDigits(shift)) | TwoDigits(pin[size])
-            let hi = rem / TwoDigits(n)
+			(hi, rem) = rem.quotientAndRemainder(dividingBy: n)
             pout[size] = Digit(hi)
-            rem -= hi * TwoDigits(n)
         }
         return Digit(rem)
-    } // InplaceDivRem1;
+    }
     
     /// Divide a long integer *a* by a digit *n*, returning both the quotient
     /// (as function result) and the remainder *rem*.
     /// The sign of *a* is ignored; *n* should not be zero.
     static private func divRem (_ a: Self, n: Digit, rem: inout Digit) -> Self {
-        assert(n > 0 && n < base, "\(#function): assertion failed")
+		precondition(n > 0 && n < base, "\(#function): assertion failed")
         let size = a.digit.count
         var z = Self(size: size)
-        rem = inplaceDivRem1(&z.digit, pin:a.digit, psize:size, n:n)
+        rem = divRem(&z.digit, pin:a.digit, psize:size, n:n)
         normalize(&z)
         return z
     }
@@ -341,15 +346,19 @@ public struct Integer : Codable, Sendable {
     /// Multiply by a single digit *n* and add a single digit *add*, ignoring the sign.
     static private func mulAdd (_ a: inout Self, n: Digit, add: Digit) {
         let sizeA = a.digit.count
+		let mask = TwoDigits(mask)
+		let n = TwoDigits(n)
         var z = Self(size:sizeA+1)
         var carry = TwoDigits(add)
-        for i in 0..<sizeA {
-            carry += TwoDigits(a.digit[i]) * TwoDigits(n)
-            z.digit[i] = Digit(carry & TwoDigits(mask))
-            carry >>= TwoDigits(shift)
-        }
-        z.digit[sizeA] = Digit(carry)
-        normalize(&z)
+		z.digit.withUnsafeMutableBufferPointer { uz in
+			for i in 0..<sizeA {
+				carry += TwoDigits(a.digit[i]) * n
+				uz[i] = Digit(carry & mask)
+				carry >>= shift
+			}
+			uz[sizeA] = Digit(carry)
+		}
+		Self.normalize(&z)
         a = z
     }
     
@@ -359,7 +368,9 @@ public struct Integer : Codable, Sendable {
         let d = Digit(TwoDigits(base) / TwoDigits(w1.digit[sizeW-1]+1))
         var v = v1, w = w1
         mulAdd(&v, n:d, add:0)
-        mulAdd(&w, n:d, add:0)
+		mulAdd(&w, n:d, add:0)
+		//v.multiply(d)
+		//w.multiply(d)
         
         assert(v1.digit.count >= sizeW && sizeW > 1, "\(#function): assertion 1 failed")
         assert(sizeW == w.digit.count, "\(#function): assertion 2 failed")
@@ -456,7 +467,7 @@ public struct Integer : Codable, Sendable {
     @inlinable func mod (_ w: Self) -> Self { self.divMod(w).mod }
 	
 	/// Maximum value of rⁿ where `r `is the radix and `n` is the power
-	private static let _maxPowers = [0, 0, // these are ignored
+	private static let _maxPowers: [Digit] = [0, 0, // these are ignored
 		 536_870_912, // Radix: 2
 		 387_420_489, // Radix: 3
 		 268_435_456, // Radix: 4
@@ -495,29 +506,48 @@ public struct Integer : Codable, Sendable {
 	]
 	
 	private static let _maxDigits = [0,0, // unused
-	   // maximum bits in Digit for radix 2...36 without overflowing
+	   // maximum radix power for radix 2...36 without overflowing Digit
 	   29, 18, 14, 12, 11, 10, 9, 9, 9, 8, 8, 8, 7, 7, 7, 7, 7, 7, 6, 6, 6,
 	   6, 6, 6, 6, 6, 6, 6, 6, 6, 5, 5, 5, 5, 5,
 	]
     
+	
+	static var generateTable = false
+	private static let _generateTable: Bool = {
+		// Only used for creating the _maxPowers & _maxDigits tables
+		for base in 2...36 {
+			var power = 1
+			var powbase = base
+			while true {
+				let temp = powbase * base
+				if temp >= Int(Self.base) { break }
+				powbase = temp
+				power += 1
+			}
+			let ps = String(format: "%2i", power)
+			let pb = String(format: "%10i", powbase)
+			print("Power: \(ps) Max: \(pb), // Radix: \(base)")
+		}
+		return false
+	}()
+	
     /** Convert an *Integer* object to a string, using a given conversion base
 		where `2 ≤ outputBase ≤ 36`
 	 */
     public func description (_ outputBase: Int) -> String {
-		//let generateTable = false
         var str = ""
         let sizeA = self.digit.count
+		Self.generateTable = Self.generateTable && Self._generateTable
 		precondition((2...36).contains(outputBase), "\(#function): 2 ≤ base ≤ 36")
         
         if sizeA == 0 {
             return "0"
-        } else if outputBase & (outputBase-1) == 0 {
+		} else if (outputBase & (outputBase-1)) == 0 {
             // special case where radix is power of two
 			let baseBits = outputBase.trailingZeroBitCount
 			let mask = TwoDigits(outputBase - 1)
 			var accum: TwoDigits = 0
 			var accumBits = TwoDigits(0)
-			
 			for i in 0..<sizeA {
 				accum |= TwoDigits(digit[i]) << accumBits
 				accumBits += TwoDigits(Self.shift)
@@ -534,12 +564,6 @@ public struct Integer : Codable, Sendable {
             /* powbase <- largest power of outputBase that fits in a Digit. */
 			let powbase = Self._maxPowers[outputBase]  /* powbase == outputBase ** power */
 			let power = Self._maxDigits[outputBase]
-//			while true {
-//				let temp = powbase * outputBase
-//				if temp > Int(Self.base) { break }
-//				powbase = temp
-//				power += 1
-//			}
 			
 			/* Get a scratch area for repeated division. */
 			var scratch = self
@@ -548,7 +572,7 @@ public struct Integer : Codable, Sendable {
 			/* Repeatedly divide by powbase. */
 			repeat {
 				var ntostore = power
-				var rem = Self.inplaceDivRem1(&scratch.digit, pin:scratch.digit, psize:size, n:Digit(powbase))
+				var rem = Self.divRem(&scratch.digit, pin:scratch.digit, psize:size, n:powbase)
 				if scratch.digit[size-1] == 0 { size -= 1 }
 				
 				/* Break rem into digits. */
@@ -567,10 +591,19 @@ public struct Integer : Codable, Sendable {
         }
         return negative ? "-" + str : str
     }
+	
+	// These should be safe for multiple tasks since the values never change
+	static var _divisors : [[Int]] = {
+		var divs = [[Int]](repeating: [0], count: 37)
+		for base in 2...36 {
+			divs[base][0] = base
+		}
+		return divs
+	}()
     
     /// Converts a string `str` to an Integer using digits from the `inputBase`.
     static public func fromString (_ str: String, inputBase: Int) -> Self {
-        assert(2 <= inputBase && inputBase <= 36, "\(#function): 2 ≤ inputBase ≤ 36")
+		precondition((2...36).contains(inputBase), "\(#function): 2 ≤ inputBase ≤ 36")
         
         var negative = false
         
@@ -587,7 +620,6 @@ public struct Integer : Codable, Sendable {
             }
         }
         
-        let upperCharacter = String(baseDigits[inputBase-1])
         var z = Self.zero
         if inputBase & (inputBase-1) == 0 {
             // handle power-of-two radices
@@ -604,39 +636,44 @@ public struct Integer : Codable, Sendable {
                     bitsInAccum += bitsPerDigit
                     if bitsInAccum >= shift {
                         z.digit[i] = Digit(accum & TwoDigits(mask)); i+=1    // just store the required *shift* bits
-                        assert(i <= n, "Not enough digits in z")
+                        precondition(i <= n, "Not enough digits in z")
                         accum = accum >> shift
                         bitsInAccum -= Int(shift)
-                        assert(bitsInAccum < shift, "Too many bits")
+						precondition(bitsInAccum < shift, "Too many bits")
                     }
                 } else {
-                    assertionFailure("\(#function): character '\(c)' must be '0' to '\(upperCharacter)'")
+                    assertionFailure("\(#function): character '\(c)' must be '0' to 'Z'")
                 }
             }
             if bitsInAccum > 0 {
-                assert(bitsInAccum <= shift, "Too many bits")
+				precondition(bitsInAccum <= shift, "Too many bits")
                 z.digit[i] = Digit(accum); i+=1
-                assert(i <= n, "Not enough digits in z")
+				precondition(i <= n, "Not enough digits in z")
             }
             normalize(&z)
         } else {
             // other radices like 10
-            var divisors = [Int]()
-            var x = 1
-            for _ in 1...s.count {
-                x *= inputBase
-                if x > base { break }
-                divisors.append(x)
-            }
+			let size = Self._maxDigits[inputBase]
+			if Self._divisors[inputBase].count == 1 {
+				// only calculate this if not already in '_divisors' cache
+				var baseDivisors = [Int]()
+				var x = 1
+				for _ in 1...Self._maxDigits[inputBase] {
+					x *= inputBase
+					if x > base { break }
+					baseDivisors.append(x)
+				}
+				Self._divisors[inputBase] = baseDivisors  // update global data
+			}
             while !s.isEmpty {
-                var si = ""; si.reserveCapacity(divisors.count)
-                for _ in 1...divisors.count where !s.isEmpty {
-                    si.append(s.removeFirst())
-                }
-                if let d = Int(si, radix: inputBase) {
-                    Self.mulAdd(&z, n:Digit(divisors[si.count-1]), add:Digit(d))
+				var si = ""; si.reserveCapacity(size)
+				let sizeToRemove = Swift.min(s.count, size)
+				si += s.prefix(sizeToRemove)
+				s = String(s.dropFirst(sizeToRemove))
+				if let d = Digit(si, radix: inputBase) {
+					Self.mulAdd(&z, n:Digit(Self._divisors[inputBase][si.count-1]), add:d)
                 } else {
-                    assertionFailure("\(#function): string characters \"\(si)\" must be '0' to '\(upperCharacter)'")
+                    assertionFailure("\(#function): string characters \"\(si)\" must be '0' to 'Z'")
                 }
             }
         }
@@ -644,12 +681,10 @@ public struct Integer : Codable, Sendable {
         return z
     }
     
-    /// Mapping of integer to base digits so that baseDigits[10] -> "A"
-    static private let baseDigits = Array("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ")
-    
     /// Bitwise signed 1's complement.  The result equals -(a+1).
     public func invert() -> Self {
         var a = self
+		//a.add(Digit(1))
         Self.mulAdd(&a, n: 1, add: 1)
         a.negative = !negative
         return a
@@ -939,6 +974,7 @@ public struct Integer : Codable, Sendable {
 
         for lx in start...Digit(x) {
             Self.mulAdd(&f, n: lx, add: 0)  /* f=f*x */
+			// f.multiply(lx)
         }
         Self.normalize(&f)
         return f
@@ -950,6 +986,7 @@ public struct Integer : Codable, Sendable {
         var f = Self.one
         for lx in 2...Digit(Self.factEnd) {
             Self.mulAdd(&f, n: lx, add: 0)  /* f=f*x */
+			// f.multiply(lx)
             if lx.isMultiple(of: Digit(Self.factInterval)) {
                 var s = f
                 Self.normalize(&s)
